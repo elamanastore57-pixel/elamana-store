@@ -1,0 +1,193 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'elamanastore57@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isSafeImageUrl(url) {
+      return url is string &&
+        url.size() >= 5 &&
+        url.size() <= 600 &&
+        url.matches('^(https?://|/src/assets/images/|/uploads/).*') &&
+        !url.matches('.*\\.\\..*');
+    }
+
+    // Category validator
+    function isValidCategory(data, categoryId) {
+      return data.keys().hasAll(['id', 'name', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'name', 'createdAt']) &&
+        data.id == categoryId &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 60 &&
+        data.createdAt is timestamp;
+    }
+
+    // Product validator
+    function isValidProduct(data, productId) {
+      return data.keys().hasAll([
+          'id', 'name', 'sku', 'category', 'price', 'stock',
+          'markedOutOfStock', 'specs', 'warranty', 'description',
+          'imageUrl', 'featured', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'name', 'sku', 'category', 'price', 'stock',
+          'markedOutOfStock', 'specs', 'warranty', 'description',
+          'imageUrl', 'featured', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == productId &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 140 &&
+        data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 50 &&
+        isValidId(data.category) &&
+        data.price is number && data.price > 0 && data.price <= 1000000 &&
+        data.stock is int && data.stock >= 0 && data.stock <= 100000 &&
+        data.markedOutOfStock is bool &&
+        data.specs is string && data.specs.size() <= 160 &&
+        data.warranty is string && data.warranty.size() <= 80 &&
+        data.description is string && data.description.size() <= 1000 &&
+        isSafeImageUrl(data.imageUrl) &&
+        data.featured is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Order validator (enforces pending initial status, 60 EGP shipping fee, bounded items list)
+    function isValidOrder(data, orderId) {
+      return data.keys().hasAll([
+          'id', 'orderNumber', 'customerName', 'phone', 'address', 'city',
+          'notes', 'items', 'subtotal', 'shippingFee', 'total', 'status', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'orderNumber', 'customerName', 'phone', 'address', 'city',
+          'notes', 'items', 'subtotal', 'shippingFee', 'total', 'status', 'createdAt'
+        ]) &&
+        data.id == orderId &&
+        isValidId(data.id) &&
+        data.orderNumber is string && data.orderNumber.size() >= 3 && data.orderNumber.size() <= 30 &&
+        data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 100 &&
+        data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 30 &&
+        data.address is string && data.address.size() >= 3 && data.address.size() <= 240 &&
+        data.city is string && data.city.size() >= 2 && data.city.size() <= 60 &&
+        data.notes is string && data.notes.size() <= 300 &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 30 &&
+        data.items[0] is map &&
+        data.items[0].keys().hasAll(['productId', 'name', 'sku', 'price', 'quantity']) &&
+        data.items[0].keys().hasOnly(['productId', 'name', 'sku', 'price', 'quantity']) &&
+        data.items[0].productId is string && data.items[0].productId.size() >= 2 && data.items[0].productId.size() <= 64 &&
+        data.items[0].name is string && data.items[0].name.size() >= 1 && data.items[0].name.size() <= 140 &&
+        data.items[0].sku is string && data.items[0].sku.size() >= 1 && data.items[0].sku.size() <= 50 &&
+        data.items[0].price is number && data.items[0].price > 0 && data.items[0].price <= 1000000 &&
+        data.items[0].quantity is int && data.items[0].quantity >= 1 && data.items[0].quantity <= 99 &&
+        data.subtotal is number && data.subtotal > 0 && data.subtotal <= 10000000 &&
+        data.shippingFee is number && data.shippingFee == 60 &&
+        data.total is number && data.total == data.subtotal + 60 &&
+        data.status in ['pending', 'processing', 'shipped', 'cancelled'] &&
+        data.createdAt is timestamp;
+    }
+
+    // Connection check path
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Categories collection (public storefront reads, admin-only mutations)
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow create: if isAdmin() &&
+        isValidId(categoryId) &&
+        isValidCategory(incoming(), categoryId) &&
+        incoming().createdAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(categoryId) &&
+        isValidCategory(incoming(), categoryId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name']);
+      allow delete: if isAdmin() && isValidId(categoryId);
+    }
+
+    // Products collection (public storefront reads, admin-only mutations)
+    match /products/{productId} {
+      allow get: if isValidId(productId);
+      allow list: if true;
+      allow create: if isAdmin() &&
+        isValidId(productId) &&
+        isValidProduct(incoming(), productId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (incoming().category == 'general' || exists(/databases/$(database)/documents/categories/$(incoming().category)));
+      allow update: if isAdmin() &&
+        isValidId(productId) &&
+        isValidProduct(incoming(), productId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'sku', 'category', 'price', 'stock', 'markedOutOfStock',
+            'specs', 'warranty', 'description', 'imageUrl', 'featured', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'stock', 'markedOutOfStock', 'updatedAt'
+          ])
+        );
+      allow delete: if isAdmin() && isValidId(productId);
+    }
+
+    // Orders collection (PII isolated to admin reads; shoppers can create pending orders)
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(orderId) &&
+        isValidOrder(incoming(), orderId) &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(orderId) &&
+        isValidOrder(incoming(), orderId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    // Admin registry (read-only self-check, no client-side escalation)
+    match /admins/{userId} {
+      allow get: if isVerifiedUser() && request.auth.uid == userId;
+      allow list, create, update, delete: if false;
+    }
+  }
+}
